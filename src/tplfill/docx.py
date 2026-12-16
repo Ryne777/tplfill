@@ -18,10 +18,12 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 
+from .ooxml import ZIP_READ_ERRORS, decode_xml
+from .placeholders import PLACEHOLDER_RE as _PLACEHOLDER
+
 _WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _DOCUMENT_XML = "word/document.xml"
-_PLACEHOLDER = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
 _NS_DECL = re.compile(r'xmlns(?::([A-Za-z][\w.-]*))?="([^"]+)"')
 _RESERVED_PREFIX = re.compile(r"ns\d+$")
 _START_TAG = re.compile(r"<[^>]+>")
@@ -77,7 +79,24 @@ def fill(data: bytes, values: dict[str, str]) -> bytes:
             replacements[part] = _serialize_document(root, declared)
     if not replacements:
         return data
-    return _rewrite_zip(data, replacements)
+    try:
+        return _rewrite_zip(data, replacements)
+    except ZIP_READ_ERRORS as exc:
+        raise DocxError("not a valid .docx: corrupt or unreadable ZIP archive") from exc
+
+
+def text_blocks(data: bytes) -> list[tuple[str, str]]:
+    """Return ``(part name, paragraph text)`` for every non-empty paragraph.
+
+    Used by the read-only preview; the document is never modified.
+    """
+    blocks: list[tuple[str, str]] = []
+    for part, root, _ in _text_parts(data):
+        for paragraph in root.iter(f"{{{_WORD_NS}}}p"):
+            text = _paragraph_text(paragraph)
+            if text.strip():
+                blocks.append((part, text))
+    return blocks
 
 
 def _text_parts(data: bytes) -> list[tuple[str, ET.Element, dict[str, str]]]:
@@ -90,15 +109,23 @@ def _text_parts(data: bytes) -> list[tuple[str, ET.Element, dict[str, str]]]:
             parts = []
             for name in [n for n in names if n.startswith("word/") and n.endswith(".xml")]:
                 raw = archive.read(name)
-                declared = _declared_prefixes(raw.decode("utf-8"))
-                parts.append((name, _parse_xml_part(name, raw), declared))
-    except zipfile.BadZipFile as exc:
+                text = _decode_xml(name, raw)
+                declared = _declared_prefixes(text)
+                parts.append((name, _parse_xml_part(name, text), declared))
+    except ZIP_READ_ERRORS as exc:
         raise DocxError("not a valid .docx: corrupt or unreadable ZIP archive") from exc
     return parts
 
 
-def _parse_xml_part(name: str, raw: bytes) -> ET.Element:
-    text = raw.decode("utf-8")
+def _decode_xml(name: str, raw: bytes) -> str:
+    """Decode one XML part, converting decoding problems to DocxError."""
+    try:
+        return decode_xml(raw)
+    except ValueError as exc:
+        raise DocxError(f"cannot decode {name} inside the .docx: {exc}") from exc
+
+
+def _parse_xml_part(name: str, text: str) -> ET.Element:
     for prefix, uri in _declared_prefixes(text).items():
         if prefix and not _RESERVED_PREFIX.match(prefix):
             ET.register_namespace(prefix, uri)

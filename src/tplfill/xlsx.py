@@ -15,17 +15,23 @@ from __future__ import annotations
 
 import copy
 import io
+import posixpath
 import re
 import xml.etree.ElementTree as ET
 import zipfile
 
+from .ooxml import ZIP_READ_ERRORS, decode_xml
+from .placeholders import PLACEHOLDER_RE as _PLACEHOLDER
+
 _SSML_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_OFFICE_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_PACKAGE_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _WORKBOOK_XML = "xl/workbook.xml"
+_WORKBOOK_RELS = "xl/_rels/workbook.xml.rels"
 _SHARED_STRINGS = "xl/sharedStrings.xml"
 _WORKSHEETS = "xl/worksheets/"
 _STYLES_XML = "xl/styles.xml"
-_PLACEHOLDER = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
 _NS_DECL = re.compile(r'xmlns(?::([A-Za-z][\w.-]*))?="([^"]+)"')
 _RESERVED_PREFIX = re.compile(r"ns\d+$")
 _START_TAG = re.compile(r"<[^>]+>")
@@ -90,16 +96,106 @@ def fill(data: bytes, values: dict[str, str]) -> bytes:
         replacements[_STYLES_XML] = _serialize(styles_part[0], styles_part[1])
     if not replacements:
         return data
-    return _rewrite_zip(data, replacements)
+    try:
+        return _rewrite_zip(data, replacements)
+    except ZIP_READ_ERRORS as exc:
+        raise XlsxError("not a valid .xlsx: corrupt or unreadable ZIP archive") from exc
+
+
+def text_blocks(data: bytes) -> list[tuple[str, str, str]]:
+    """Return ``(sheet name, cell address, text)`` for every non-empty cell.
+
+    Used by the read-only preview; the workbook is never modified.
+    """
+    parts = _text_parts(data)
+    shared_strings = _shared_strings_list(parts)
+    sheet_names = _sheet_names(data, parts)
+    blocks: list[tuple[str, str, str]] = []
+    for part, root, _ in parts:
+        if not part.startswith(_WORKSHEETS):
+            continue
+        sheet = sheet_names.get(part, part.rsplit("/", 1)[-1].removesuffix(".xml"))
+        for row in root.iter(f"{{{_SSML_NS}}}row"):
+            for cell in row.findall(f"{{{_SSML_NS}}}c"):
+                address = cell.get("r")
+                text = _cell_text(cell, shared_strings)
+                if address and text.strip():
+                    blocks.append((sheet, address, text))
+    return blocks
+
+
+def _sheet_names(
+    data: bytes, parts: list[tuple[str, ET.Element, dict[str, str]]]
+) -> dict[str, str]:
+    """Map worksheet part names to visible sheet names via workbook rels."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            workbook_raw = archive.read(_WORKBOOK_XML)
+            names = archive.namelist()
+            rels_raw = archive.read(_WORKBOOK_RELS) if _WORKBOOK_RELS in names else None
+    except (KeyError, *ZIP_READ_ERRORS):
+        return {}
+
+    try:
+        workbook = ET.fromstring(_decode_xml(_WORKBOOK_XML, workbook_raw))
+        rels = (
+            ET.fromstring(_decode_xml(_WORKBOOK_RELS, rels_raw))
+            if rels_raw is not None
+            else None
+        )
+    except (XlsxError, ET.ParseError):
+        return {}
+
+    sheets = workbook.find(f"{{{_SSML_NS}}}sheets")
+    if sheets is None:
+        return {}
+    sheet_elements = sheets.findall(f"{{{_SSML_NS}}}sheet")
+    sheet_names = [sheet.get("name") or "" for sheet in sheet_elements]
+    worksheet_parts = [part for part, _, _ in parts if part.startswith(_WORKSHEETS)]
+
+    if rels is not None:
+        targets: dict[str, str] = {}
+        for relation in rels.iter(f"{{{_PACKAGE_REL_NS}}}Relationship"):
+            rel_id = relation.get("Id")
+            target = relation.get("Target")
+            if rel_id and target:
+                targets[rel_id] = _normalize_part(target)
+        mapping: dict[str, str] = {}
+        for sheet, name in zip(sheet_elements, sheet_names):
+            rel_id = sheet.get(f"{{{_OFFICE_REL_NS}}}id")
+            part = targets.get(rel_id or "")
+            if part and name:
+                mapping[part] = name
+        if mapping:
+            return mapping
+
+    return {
+        part: name
+        for part, name in zip(worksheet_parts, sheet_names)
+        if name
+    }
+
+
+def _normalize_part(target: str) -> str:
+    """Resolve a relationship target to a ZIP part name."""
+    if target.startswith("/"):
+        return posixpath.normpath(target.lstrip("/"))
+    if target.startswith("xl/"):
+        return posixpath.normpath(target)
+    return posixpath.normpath(posixpath.join("xl", target))
 
 
 def _read_part(data: bytes, name: str) -> tuple[ET.Element, dict[str, str]] | None:
     """Parse one optional workbook part with its namespace declarations."""
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        if name not in archive.namelist():
-            return None
-        raw = archive.read(name)
-    return _parse_xml_part(name, raw), _declared_prefixes(raw.decode("utf-8"))
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            if name not in archive.namelist():
+                return None
+            raw = archive.read(name)
+    except ZIP_READ_ERRORS as exc:
+        raise XlsxError("not a valid .xlsx: corrupt or unreadable ZIP archive") from exc
+    text = _decode_xml(name, raw)
+    return _parse_xml_part(name, text), _declared_prefixes(text)
 
 
 def _shared_strings_list(parts: list[tuple[str, ET.Element, dict[str, str]]]) -> list[str]:
@@ -222,15 +318,23 @@ def _text_parts(data: bytes) -> list[tuple[str, ET.Element, dict[str, str]]]:
                 selected.insert(0, _SHARED_STRINGS)
             for name in selected:
                 raw = archive.read(name)
-                declared = _declared_prefixes(raw.decode("utf-8"))
-                parts.append((name, _parse_xml_part(name, raw), declared))
-    except zipfile.BadZipFile as exc:
+                text = _decode_xml(name, raw)
+                declared = _declared_prefixes(text)
+                parts.append((name, _parse_xml_part(name, text), declared))
+    except ZIP_READ_ERRORS as exc:
         raise XlsxError("not a valid .xlsx: corrupt or unreadable ZIP archive") from exc
     return parts
 
 
-def _parse_xml_part(name: str, raw: bytes) -> ET.Element:
-    text = raw.decode("utf-8")
+def _decode_xml(name: str, raw: bytes) -> str:
+    """Decode one XML part, converting decoding problems to XlsxError."""
+    try:
+        return decode_xml(raw)
+    except ValueError as exc:
+        raise XlsxError(f"cannot decode {name} inside the .xlsx: {exc}") from exc
+
+
+def _parse_xml_part(name: str, text: str) -> ET.Element:
     for prefix, uri in _declared_prefixes(text).items():
         if _RESERVED_PREFIX.match(prefix):
             continue

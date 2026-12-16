@@ -9,10 +9,11 @@ from __future__ import annotations
 import io
 import zipfile
 import xml.etree.ElementTree as ET
+import zlib
 
 import pytest
 
-from tplfill.docx import DocxError, extract_placeholders, fill
+from tplfill.docx import DocxError, extract_placeholders, fill, text_blocks
 
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
@@ -141,3 +142,76 @@ def test_fill_preserves_other_zip_entries():
     result = fill(data, {"a": "1"})
     with zipfile.ZipFile(io.BytesIO(result)) as archive:
         assert archive.read("custom/extra.txt") == b"keep me"
+
+
+def test_text_blocks_returns_paragraphs_and_part_names():
+    data = make_docx(
+        _minimal_document(
+            '<w:p><w:r><w:t>Первый</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>{{имя}}</w:t></w:r></w:p>'
+        ),
+        extra_parts={
+            "word/header1.xml": _minimal_document(
+                '<w:p><w:r><w:t>Шапка {{орган}}</w:t></w:r></w:p>'
+            )
+        },
+    )
+    blocks = text_blocks(data)
+    assert ("word/document.xml", "Первый") in blocks
+    assert ("word/document.xml", "{{имя}}") in blocks
+    assert ("word/header1.xml", "Шапка {{орган}}") in blocks
+
+
+def test_text_blocks_skips_empty_paragraphs():
+    data = make_docx(
+        _minimal_document(
+            '<w:p><w:r><w:t> </w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>Текст</w:t></w:r></w:p>'
+        )
+    )
+    assert text_blocks(data) == [("word/document.xml", "Текст")]
+
+
+def test_text_blocks_rejects_garbage_bytes():
+    with pytest.raises(DocxError):
+        text_blocks(b"not a zip")
+
+
+def _zip_with_document(payload: bytes) -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        archive.writestr("word/document.xml", payload)
+    return out.getvalue()
+
+
+def test_reads_utf16_document():
+    document = (
+        '<?xml version="1.0" encoding="UTF-16"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body><w:p><w:r><w:t>Привет, {{имя}}!</w:t></w:r></w:p></w:body></w:document>"
+    )
+    data = _zip_with_document(document.encode("utf-16"))
+    assert extract_placeholders(data) == {"имя"}
+    assert text_blocks(data) == [("word/document.xml", "Привет, {{имя}}!")]
+    assert "Привет, Аня!" in _joined_text(fill(data, {"имя": "Аня"}))
+
+
+def test_rejects_invalid_utf8_document():
+    with pytest.raises(DocxError):
+        extract_placeholders(_zip_with_document(b"\x80"))
+
+
+@pytest.mark.parametrize(
+    "error",
+    [RuntimeError("encrypted"), EOFError("truncated"), zlib.error("bad deflate")],
+    ids=["encrypted", "truncated", "deflate"],
+)
+def test_zip_read_errors_are_wrapped(monkeypatch, error):
+    data = _zip_with_document(_DOCUMENT_XML.encode("utf-8"))
+
+    def boom(self, name):
+        raise error
+
+    monkeypatch.setattr(zipfile.ZipFile, "read", boom)
+    with pytest.raises(DocxError):
+        text_blocks(data)
